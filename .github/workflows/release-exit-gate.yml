@@ -55,7 +55,7 @@ jobs:
           node-version: '22.x'
           cache: 'npm'
 
-      - name: Build, test, and pack geofire-common + geofire BEFORE GCP auth
+      - name: Build and pack geofire-common + geofire BEFORE GCP auth
         id: pack
         shell: bash
         run: |
@@ -65,7 +65,7 @@ jobs:
           npm ci
           npm run bootstrap
           npm run build
-          npm test
+          # Unit tests require the Realtime Database emulator and already run in CI Tests on master.
 
           common_ver="$(node -p "require('./packages/geofire-common/package.json').version")"
           geofire_ver="$(node -p "require('./packages/geofire/package.json').version")"
