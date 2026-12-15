@@ -1,0 +1,209 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Ordered two-group Exit Gate npm release workflow for firebase/geofire-js:
+# publishes geofire-common first, then geofire (which depends on geofire-common).
+name: Publish geofire-js via OSS Exit Gate
+
+permissions: {}
+
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      dist_tag:
+        description: 'npm dist-tag (latest, next, or beta)'
+        required: true
+        default: 'latest'
+        type: choice
+        options:
+          - latest
+          - next
+          - beta
+
+jobs:
+  publish:
+    if: github.repository == 'firebase/geofire-js' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad7ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: '22.x'
+          cache: 'npm'
+
+      - name: Build, test, and pack geofire-common + geofire BEFORE GCP auth
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          npm ci
+          npm run bootstrap
+          npm run build
+          npm test
+
+          common_ver="$(node -p "require('./packages/geofire-common/package.json').version")"
+          geofire_ver="$(node -p "require('./packages/geofire/package.json').version")"
+          if [ -z "${common_ver}" ] || [ -z "${geofire_ver}" ]; then
+            echo "ERROR: failed to read versions (geofire-common=${common_ver}, geofire=${geofire_ver})" >&2
+            exit 1
+          fi
+
+          pack_dir="${RUNNER_TEMP}/npm-pack"
+          rm -rf "${pack_dir}"
+          mkdir -p "${pack_dir}"
+
+          common_tgz="${pack_dir}/$(npm pack ./packages/geofire-common --pack-destination "${pack_dir}" | tail -n 1)"
+          geofire_tgz="${pack_dir}/$(npm pack ./packages/geofire --pack-destination "${pack_dir}" | tail -n 1)"
+
+          for tgz in "${common_tgz}" "${geofire_tgz}"; do
+            if [ ! -f "${tgz}" ]; then
+              echo "ERROR: packed tarball not found at ${tgz}" >&2
+              exit 1
+            fi
+            tar_entries="$(tar -tzf "${tgz}")"
+            if printf '%s\n' "${tar_entries}" | grep -Eq '(^|/)(gha-creds-[^/]*\.json|\.npmrc|manifest\.json)$'; then
+              echo "ERROR: sensitive file detected inside tarball ${tgz}" >&2
+              exit 1
+            fi
+          done
+
+          echo "common_ver=${common_ver}" >> "${GITHUB_OUTPUT}"
+          echo "geofire_ver=${geofire_ver}" >> "${GITHUB_OUTPUT}"
+          echo "common_tgz=${common_tgz}" >> "${GITHUB_OUTPUT}"
+          echo "geofire_tgz=${geofire_tgz}" >> "${GITHUB_OUTPUT}"
+
+      - name: Authenticate to OSS Exit Gate via WIF
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Stage tarballs to Artifact Registry and trigger ordered OSS Exit Gate release
+        shell: bash
+        env:
+          COMMON_VER: ${{ steps.pack.outputs.common_ver }}
+          GEOFIRE_VER: ${{ steps.pack.outputs.geofire_ver }}
+          COMMON_TGZ: ${{ steps.pack.outputs.common_tgz }}
+          GEOFIRE_TGZ: ${{ steps.pack.outputs.geofire_tgz }}
+          DIST_TAG: ${{ inputs.dist_tag }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          AR_PROJECT: oss-exit-gate-prod
+          AR_LOCATION: us
+          AR_REPO: geofire-js--npm
+          MANIFEST_BUCKET: gs://oss-exit-gate-prod-projects-bucket/geofire-js/npm/manifests
+        run: |
+          set -euo pipefail
+          umask 077
+          npmrc_path="${RUNNER_TEMP}/exit-gate-${RUN_ID}-${RUN_ATTEMPT}.npmrc"
+          manifest_path="${RUNNER_TEMP}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          trap 'rm -f "${npmrc_path}" "${manifest_path}" "${COMMON_TGZ}" "${GEOFIRE_TGZ}"' EXIT
+
+          delete_if_exists() {
+            local pkg="$1"
+            local ver="$2"
+            local existing_pkg
+            existing_pkg="$(gcloud artifacts packages list \
+              --project="${AR_PROJECT}" \
+              --location="${AR_LOCATION}" \
+              --repository="${AR_REPO}" \
+              --format=json | jq -r --arg pkg "${pkg}" \
+                '.[] | select(.name == $pkg or (.name | endswith("/packages/" + $pkg)) or (.name | endswith("/packages/" + ($pkg | @uri)))) | .name' | head -n 1)"
+            if [ -n "${existing_pkg}" ]; then
+              local existing_ver
+              existing_ver="$(gcloud artifacts versions list \
+                --project="${AR_PROJECT}" \
+                --location="${AR_LOCATION}" \
+                --repository="${AR_REPO}" \
+                --package="${pkg}" \
+                --format=json | jq -r --arg ver "${ver}" \
+                  '.[] | select(.name == $ver or (.name | endswith("/versions/" + $ver)) or (.name | endswith("/versions/" + ($ver | @uri)))) | .name' | head -n 1)"
+              if [ -n "${existing_ver}" ]; then
+                gcloud artifacts versions delete "${ver}" \
+                  --project="${AR_PROJECT}" \
+                  --location="${AR_LOCATION}" \
+                  --repository="${AR_REPO}" \
+                  --package="${pkg}" \
+                  --delete-tags \
+                  --quiet
+              fi
+            fi
+          }
+
+          delete_if_exists "geofire-common" "${COMMON_VER}"
+          delete_if_exists "geofire" "${GEOFIRE_VER}"
+
+          ACCESS_TOKEN="$(gcloud auth print-access-token)"
+          if [ -z "${ACCESS_TOKEN}" ]; then
+            echo "ERROR: failed to obtain OAuth access token" >&2
+            exit 1
+          fi
+          echo "::add-mask::${ACCESS_TOKEN}"
+
+          cat <<NPMRC > "${npmrc_path}"
+          //us-npm.pkg.dev/${AR_PROJECT}/${AR_REPO}/:_authToken=${ACCESS_TOKEN}
+          always-auth=true
+          NPMRC
+
+          NPM_CONFIG_USERCONFIG="${npmrc_path}" npm publish "${COMMON_TGZ}" \
+            --registry="https://us-npm.pkg.dev/${AR_PROJECT}/${AR_REPO}/" \
+            --tag="${DIST_TAG}"
+          NPM_CONFIG_USERCONFIG="${npmrc_path}" npm publish "${GEOFIRE_TGZ}" \
+            --registry="https://us-npm.pkg.dev/${AR_PROJECT}/${AR_REPO}/" \
+            --tag="${DIST_TAG}"
+
+          jq -n \
+            --arg common_ver "${COMMON_VER}" \
+            --arg geofire_ver "${GEOFIRE_VER}" \
+            --arg tag "${DIST_TAG}" '{
+              publish_all: false,
+              publishing_groups: [
+                {
+                  packages: [
+                    { name: "geofire-common", version: $common_ver }
+                  ]
+                },
+                {
+                  packages: [
+                    { name: "geofire", version: $geofire_ver }
+                  ]
+                }
+              ],
+              registry_config: {
+                npm: {
+                  tags: [$tag]
+                }
+              }
+            }' > "${manifest_path}"
+
+          manifest_dest="${MANIFEST_BUCKET}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          gcloud storage cp --if-generation-match=0 "${manifest_path}" "${manifest_dest}"
+          echo "Uploaded ordered OSS Exit Gate release manifest for geofire-common@${COMMON_VER} -> geofire@${GEOFIRE_VER}."
